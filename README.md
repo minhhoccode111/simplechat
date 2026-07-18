@@ -6,10 +6,14 @@ random guest nicknames, inline HTML
 ## Concepts Learned
 
 - Golang + Websocket
-- Deploy Go binary to VPS with Docker (scratch image) + Caddy reverse proxy
+- Deploy Go binary to VPS with systemd + Caddy reverse proxy
 - QA.md
 
 ## Bugs Encountered
+
+> These incidents are kept as historical lessons. The nginx-specific ones
+> happened during the earlier Docker + nginx deployment; the current
+> deployment is systemd + Caddy (see [Deployment](#deployment)).
 
 ### Hub deadlock: goroutine sending to itself via unbuffered channel
 
@@ -38,7 +42,7 @@ goroutine that is supposed to receive from it will deadlock.
 
 ### Mixed Content: HTTPS page blocks insecure WebSocket (ws://)
 
-**Problem:** After deploying behind nginx with HTTPS, the browser console shows:
+**Problem:** After deploying behind a TLS reverse proxy (nginx at the time; Caddy now), the browser console shows:
 
 ```
 Mixed Content: The page at 'https://simplechat.minhhoccode111.com/'
@@ -55,11 +59,11 @@ The relationship is parallel:
 
 **Fix:** Change `ws://` → `wss://` in the WebSocket URL on the client side.
 
-Nginx terminates TLS and proxies to the Go app over plain HTTP/WebSocket on `127.0.0.1:8082`. The Go app never sees TLS — nginx handles the `ws://` ↔ `wss://` conversion. No server-side changes needed.
+The TLS proxy (nginx at the time; Caddy now) terminates TLS and proxies to the Go app over plain HTTP/WebSocket on `127.0.0.1:8082`. The Go app never sees TLS — the proxy handles the `ws://` ↔ `wss://` conversion. No server-side changes needed.
 
-### Nginx proxy timeout: idle WebSocket disconnects every 60s
+### Proxy idle timeout: idle WebSocket disconnects every 60s (nginx era)
 
-**Problem:** In production behind nginx, the WebSocket connection drops every 60 seconds of inactivity. The browser's `onclose` handler reconnects every 3s with a new guest username, producing a stream of "Welcome" messages for different users.
+**Problem:** In production behind nginx at the time, the WebSocket connection drops every 60 seconds of inactivity. The browser's `onclose` handler reconnects every 3s with a new guest username, producing a stream of "Welcome" messages for different users.
 
 ```
 Welcome 59b06
@@ -82,6 +86,9 @@ Key gorilla/websocket APIs:
 - `conn.WriteControl(websocket.PingMessage, ...)` — sends ping immediately via control frame
 
 **Gotcha — goroutine leak:** The ticker that drives pings runs in a separate goroutine. `ticker.Stop()` does not close the ticker channel, so `for range ticker.C` blocks forever. A `done` channel closed via `defer` is needed to terminate the goroutine when `readPump` exits.
+
+The current Caddy edge still benefits from the same keepalive; the incident
+itself was observed on nginx.
 
 ## Architecture Evolution
 
@@ -111,17 +118,23 @@ Client {
 }
 ```
 
-Two goroutines per client:
+Three goroutines per client:
 
 - `readPump()` — reads from conn, sends to hub
-- `writePump()` — reads from `send` channel, writes to conn
+- `writePump()` — reads from `send` channel, writes JSON to conn
+- ping loop — sends `WriteControl(PingMessage)` every 54s
 
 Hub never calls `WriteJSON` directly. Hub sends to each client's `send`
-channel instead. The `writePump` goroutine is the sole writer to `conn`,
-eliminating races and blocking.
+channel instead. `writePump` is the sole writer of JSON data frames; the ping
+loop sends only control frames via `WriteControl`, which gorilla allows
+concurrently with writes.
 
 Per-client buffered channel solves the slow client problem — hub enqueues and
 moves on. If channel fills up, `select/default` drops the slow client.
+
+`broadcastCh` is also buffered (cap 256). That mitigates the old self-send
+deadlock, but does not remove the structural risk: if the buffer fills, the
+hub can still block sending to itself.
 
 **Key insight:** Separate the concerns — hub manages fan-out, each client
 manages its own socket. Channels between them keep things decoupled and
@@ -129,38 +142,54 @@ non-blocking.
 
 ## Deployment
 
+Current deployment: static Go binary run by **systemd**, with **Caddy** terminating
+TLS in front. Earlier iterations used Docker + nginx; those are kept only in the
+historical notes above.
+
 ### Architecture
 
 ```
-Browser (wss://) ── Caddy (TLS) ── 127.0.0.1:8082 ── Docker container (127.0.0.1:8082)
+Browser (wss://) ── Cloudflare ── Caddy (TLS) ── 127.0.0.1:8082 ── systemd (Go binary)
 ```
 
-- **Caddy** handles TLS termination and reverse-proxies to the Go binary on `127.0.0.1:8082`
-- **Docker** runs the Go binary in a `FROM scratch` image with `--network=host` (no port mapping needed)
-- The binary binds to `127.0.0.1` inside the container; host networking makes this the host's loopback
+- **Cloudflare** proxies the public DNS/HTTPS edge.
+- **Caddy** terminates TLS and reverse-proxies to the Go binary on `127.0.0.1:8082`.
+- **systemd** runs the binary as the `mhc` user, with `Restart=always` and
+  `EnvironmentFile=/opt/simplechat/.env`.
 
 ### Deploy script (`deploy.sh`)
 
-| Step   | What happens                                                                             |
-| ------ | ---------------------------------------------------------------------------------------- |
-| Build  | `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build` — statically linked, no libc dependency |
-| Copy   | `scp` binary, `index.html`, `Dockerfile`, Caddy snippet, `.env.prod` to VPS `/tmp/`      |
-| Deploy | `docker build -t simplechat:latest` → `docker run --network=host --restart=always`       |
-| Caddy  | Compare-snippet via `diff`, copy to `/etc/caddy/snippets/` if changed, `reload caddy`    |
+| Step   | What happens                                                                                                    |
+| ------ | --------------------------------------------------------------------------------------------------------------- |
+| Build  | `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build` — statically linked, no libc dependency                        |
+| Copy   | `scp` binary, `index.html`, systemd unit, Caddy snippet, `.env.prod` to VPS `/tmp/`                             |
+| Deploy | binary/index.html/.env → `/opt/simplechat`; unit → `/etc/systemd/system`; `systemctl enable/restart simplechat` |
+| Caddy  | Compare-snippet via `diff`, copy to `/etc/caddy/snippets/` if changed, `reload caddy`                           |
 
-### Docker image
+### systemd unit
 
-```dockerfile
-FROM scratch
-COPY simplechat /simplechat
-COPY index.html /index.html
-ENV TZ=Asia/Ho_Chi_Minh
-ENTRYPOINT ["/simplechat"]
+```ini
+[Unit]
+Description=SimpleChat
+After=network.target
+
+[Service]
+Type=simple
+User=mhc
+WorkingDirectory=/opt/simplechat
+EnvironmentFile=/opt/simplechat/.env
+ExecStart=/opt/simplechat/simplechat
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
 ```
 
-- `FROM scratch` — no OS, no shell, minimal attack surface (~6MB image)
-- Timezone data is embedded in the binary via `import _ "time/tzdata"` in `main.go`
-- Environment (e.g. `PORT=8082`) loaded at runtime via `--env-file /opt/simplechat/.env`
+- No container image: the static binary is ~9.6MB (`CGO_ENABLED=0`).
+- Timezone data is embedded in the binary via `import _ "time/tzdata"` in `main.go`.
+- Environment (e.g. `PORT=8082`) is loaded at runtime from `/opt/simplechat/.env`.
+- `simplechat.service` is installed to `/etc/systemd/system/`.
 
 ### Caddy snippet
 
