@@ -30,7 +30,7 @@
         border-radius: 0.25rem;
         margin-bottom: 0.5rem;
       }
-      #messages div {
+      #messages > div {
         padding: 0.25rem 0;
       }
       #messages .system {
@@ -46,6 +46,97 @@
         color: #060;
         text-align: right;
       }
+      #messages .self .username {
+        color: #060;
+      }
+      #messages .self .markdown {
+        display: inline-block;
+        text-align: left;
+        max-width: 100%;
+      }
+      #messages .markdown {
+        overflow-wrap: anywhere;
+      }
+      #messages .markdown p {
+        margin: 0.25rem 0;
+      }
+      #messages .markdown p:first-child {
+        margin-top: 0;
+      }
+      #messages .markdown p:last-child {
+        margin-bottom: 0;
+      }
+      #messages .markdown h1,
+      #messages .markdown h2,
+      #messages .markdown h3,
+      #messages .markdown h4,
+      #messages .markdown h5,
+      #messages .markdown h6 {
+        margin: 0.4rem 0 0.2rem;
+        line-height: 1.25;
+      }
+      #messages .markdown h1 {
+        font-size: 1.4rem;
+      }
+      #messages .markdown h2 {
+        font-size: 1.25rem;
+      }
+      #messages .markdown h3 {
+        font-size: 1.1rem;
+      }
+      #messages .markdown ul,
+      #messages .markdown ol {
+        padding-left: 1.5rem;
+        margin: 0.25rem 0;
+      }
+      #messages .markdown pre {
+        background: #f4f4f4;
+        color: #222;
+        padding: 0.5rem 0.75rem;
+        border-radius: 0.25rem;
+        overflow-x: auto;
+        text-align: left;
+        margin: 0.25rem 0;
+      }
+      #messages .markdown code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 0.9em;
+        background: #f4f4f4;
+        color: #222;
+        padding: 0.1rem 0.25rem;
+        border-radius: 0.2rem;
+      }
+      #messages .markdown pre code {
+        background: transparent;
+        padding: 0;
+      }
+      #messages .markdown blockquote {
+        margin: 0.25rem 0;
+        padding-left: 0.75rem;
+        border-left: 3px solid #ccc;
+        color: #666;
+      }
+      #messages .markdown a {
+        color: #06c;
+      }
+      #messages .markdown img {
+        max-width: 100%;
+        border-radius: 0.25rem;
+      }
+      #messages .markdown table {
+        border-collapse: collapse;
+        margin: 0.25rem 0;
+      }
+      #messages .markdown th,
+      #messages .markdown td {
+        border: 1px solid #ccc;
+        padding: 0.2rem 0.4rem;
+      }
+      #messages .markdown hr {
+        border: 0;
+        border-top: 1px solid #ccc;
+        margin: 0.5rem 0;
+      }
       #message-send {
         display: flex;
         gap: 1rem;
@@ -54,8 +145,13 @@
         flex: 1;
         padding: 1em;
         font-size: 1rem;
+        font-family: inherit;
+        line-height: 1.4;
         border: 1px solid #999;
         border-radius: 0.25rem;
+        resize: vertical;
+        min-height: 3.25rem;
+        max-height: 12rem;
       }
       #send {
         padding: 1em 2em;
@@ -82,11 +178,17 @@
     <div id="wrapper">
       <div id="messages"></div>
       <div id="message-send">
-        <input id="message" type="text" placeholder="Type a message..." />
+        <textarea
+          id="message"
+          rows="2"
+          placeholder="Type a message... (Markdown supported)"
+        ></textarea>
         <input id="send" type="submit" value="Send" disabled />
       </div>
       <div id="status">Disconnected</div>
     </div>
+    <script src="https://cdn.jsdelivr.net/npm/marked@18.4.4/lib/marked.umd.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/dompurify@3.5.2/dist/purify.min.js"></script>
     <script>
       const messagesEl = document.getElementById("messages");
       const inputEl = document.getElementById("message");
@@ -95,6 +197,18 @@
 
       let ws = null;
       let username = null;
+
+      if (typeof marked !== "undefined") {
+        marked.use({ gfm: true, breaks: true });
+      }
+      if (typeof DOMPurify !== "undefined") {
+        DOMPurify.addHook("afterSanitizeAttributes", (node) => {
+          if (node.tagName === "A") {
+            node.setAttribute("target", "_blank");
+            node.setAttribute("rel", "noopener noreferrer");
+          }
+        });
+      }
 
       function connect() {
         statusEl.textContent = "Connecting...";
@@ -121,9 +235,10 @@
               appendMessage(msg.content, "system");
               break;
             case "message":
-              appendMessage(
-                msg.username + ": " + msg.content,
-                msg.username === username ? "self" : "",
+              appendChatMessage(
+                msg.username,
+                msg.content,
+                msg.username === username,
               );
               break;
           }
@@ -140,17 +255,56 @@
         };
       }
 
+      function escapeHtml(text) {
+        const chars = {
+          "&": "&amp;",
+          "<": "&lt;",
+          ">": "&gt;",
+          '"': "&quot;",
+          "'": "&#39;",
+        };
+        return text.replace(/[&<>"']/g, (c) => chars[c]);
+      }
+
+      function renderMarkdown(text) {
+        if (typeof marked === "undefined" || typeof DOMPurify === "undefined") {
+          return escapeHtml(text).replace(/\n/g, "<br>");
+        }
+        return DOMPurify.sanitize(marked.parse(text));
+      }
+
+      function scrollToBottom() {
+        messagesEl.scrollTop = messagesEl.scrollHeight;
+      }
+
       function appendMessage(text, className) {
         const div = document.createElement("div");
         div.textContent = text;
         if (className) div.className = className;
         messagesEl.appendChild(div);
-        messagesEl.scrollTop = messagesEl.scrollHeight;
+        scrollToBottom();
+      }
+
+      function appendChatMessage(from, content, isSelf) {
+        const div = document.createElement("div");
+        div.className = isSelf ? "message self" : "message";
+
+        const usernameEl = document.createElement("div");
+        usernameEl.className = "username";
+        usernameEl.textContent = from;
+
+        const bodyEl = document.createElement("div");
+        bodyEl.className = "markdown";
+        bodyEl.innerHTML = renderMarkdown(content);
+
+        div.append(usernameEl, bodyEl);
+        messagesEl.appendChild(div);
+        scrollToBottom();
       }
 
       function sendMessage() {
-        const text = inputEl.value.trim();
-        if (!text || !ws) return;
+        const text = inputEl.value;
+        if (!text.trim() || !ws) return;
         ws.send(
           JSON.stringify({
             type: "message",
@@ -164,7 +318,10 @@
 
       sendBtn.addEventListener("click", sendMessage);
       inputEl.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") sendMessage();
+        if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+          e.preventDefault();
+          sendMessage();
+        }
       });
 
       connect();
